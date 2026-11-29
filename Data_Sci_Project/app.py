@@ -5,7 +5,10 @@ import plotly.express as px
 import plotly.graph_objects as go
 import plotly.io as pio
 from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import Pipeline
 from sklearn.linear_model import LogisticRegression
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.ensemble import RandomForestClassifier
@@ -481,109 +484,129 @@ def load_data():
 
 
 df = load_data()
+df.columns = df.columns.astype(str).str.strip()
 
+required_columns = [
+    "Sales", "Profit", "Profit Status", "Discount", "Order Month Number",
+    "Quantity", "Ship Mode", "Segment", "Region", "Category", "Sub-Category"
+]
+missing_columns = [column for column in required_columns if column not in df.columns]
+if missing_columns:
+    st.error("Dataset is missing required columns: " + ", ".join(missing_columns))
+    st.stop()
+
+# Delivery Days is excluded because it is normally unknown when an order is placed.
+# The original form layout is preserved; only the unavailable input is removed.
 FEATURES = [
-    "Sales", "Quantity", "Discount", "Delivery Days", "Order Month Number",
+    "Sales", "Quantity", "Discount", "Order Month Number",
     "Ship Mode", "Segment", "Region", "Category", "Sub-Category"
 ]
 CATEGORICAL = ["Ship Mode", "Segment", "Region", "Category", "Sub-Category"]
-NUMERIC = ["Sales", "Quantity", "Discount", "Delivery Days", "Order Month Number"]
+NUMERIC = ["Sales", "Quantity", "Discount", "Order Month Number"]
 
 # ---------------------------------------------------------------
 # MODEL TRAINING (cached so it only runs once per session)
 # ---------------------------------------------------------------
 @st.cache_resource
 def train_models(data: pd.DataFrame):
-    X = data[FEATURES]
-    y = data["Profit Status"]
-    X_encoded = pd.get_dummies(X, drop_first=True)
+    """Train models with preprocessing fitted only on the training split."""
+    X = data[FEATURES].copy()
+    y = data["Profit Status"].astype(str).str.strip()
 
     X_train, X_test, y_train, y_test = train_test_split(
-        X_encoded, y, test_size=0.2, random_state=42, stratify=y
+        X, y, test_size=0.2, random_state=42, stratify=y
     )
 
-    scaler = StandardScaler()
-    X_train_scaled = scaler.fit_transform(X_train)
-    X_test_scaled = scaler.transform(X_test)
+    def make_pipeline(estimator, scale_numeric=False):
+        numeric_steps = [("imputer", SimpleImputer(strategy="median"))]
+        if scale_numeric:
+            numeric_steps.append(("scaler", StandardScaler()))
+
+        preprocessor = ColumnTransformer(
+            transformers=[
+                ("numeric", Pipeline(steps=numeric_steps), NUMERIC),
+                ("categorical", Pipeline(steps=[
+                    ("imputer", SimpleImputer(strategy="most_frequent")),
+                    ("onehot", OneHotEncoder(handle_unknown="ignore")),
+                ]), CATEGORICAL),
+            ],
+            remainder="drop",
+        )
+        return Pipeline(steps=[
+            ("preprocessor", preprocessor),
+            ("model", estimator),
+        ])
+
+    models = {
+        "Logistic Regression": make_pipeline(LogisticRegression(max_iter=1000), True),
+        "Decision Tree": make_pipeline(
+            DecisionTreeClassifier(random_state=42, max_depth=5)
+        ),
+        "Random Forest": make_pipeline(
+            RandomForestClassifier(random_state=42, n_estimators=150, n_jobs=-1)
+        ),
+    }
 
     results = {}
-
-    log_model = LogisticRegression(max_iter=1000)
-    log_model.fit(X_train_scaled, y_train)
-    y_pred = log_model.predict(X_test_scaled)
-    results["Logistic Regression"] = {
-        "model": log_model, "uses_scaling": True,
-        "accuracy": accuracy_score(y_test, y_pred),
-        "precision": precision_score(y_test, y_pred, pos_label="Loss", zero_division=0),
-        "recall": recall_score(y_test, y_pred, pos_label="Loss", zero_division=0),
-        "f1": f1_score(y_test, y_pred, pos_label="Loss", zero_division=0),
-    }
-
-    dt_model = DecisionTreeClassifier(random_state=42, max_depth=5)
-    dt_model.fit(X_train, y_train)
-    y_pred = dt_model.predict(X_test)
-    results["Decision Tree"] = {
-        "model": dt_model, "uses_scaling": False,
-        "accuracy": accuracy_score(y_test, y_pred),
-        "precision": precision_score(y_test, y_pred, pos_label="Loss", zero_division=0),
-        "recall": recall_score(y_test, y_pred, pos_label="Loss", zero_division=0),
-        "f1": f1_score(y_test, y_pred, pos_label="Loss", zero_division=0),
-    }
-
-    rf_model = RandomForestClassifier(random_state=42, n_estimators=150)
-    rf_model.fit(X_train, y_train)
-    y_pred = rf_model.predict(X_test)
-    results["Random Forest"] = {
-        "model": rf_model, "uses_scaling": False,
-        "accuracy": accuracy_score(y_test, y_pred),
-        "precision": precision_score(y_test, y_pred, pos_label="Loss", zero_division=0),
-        "recall": recall_score(y_test, y_pred, pos_label="Loss", zero_division=0),
-        "f1": f1_score(y_test, y_pred, pos_label="Loss", zero_division=0),
-    }
+    for name, pipeline in models.items():
+        pipeline.fit(X_train, y_train)
+        y_pred = pipeline.predict(X_test)
+        results[name] = {
+            "model": pipeline,
+            "accuracy": accuracy_score(y_test, y_pred),
+            "precision": precision_score(
+                y_test, y_pred, pos_label="Loss", zero_division=0
+            ),
+            "recall": recall_score(
+                y_test, y_pred, pos_label="Loss", zero_division=0
+            ),
+            "f1": f1_score(
+                y_test, y_pred, pos_label="Loss", zero_division=0
+            ),
+        }
 
     comparison = pd.DataFrame([
-        {"Model": name, "Accuracy": r["accuracy"], "Loss Precision": r["precision"],
-         "Loss Recall": r["recall"], "Loss F1-Score": r["f1"]}
-        for name, r in results.items()
-    ]).sort_values(by=["Loss F1-Score", "Loss Recall", "Accuracy"], ascending=False).reset_index(drop=True)
+        {
+            "Model": name,
+            "Accuracy": result["accuracy"],
+            "Loss Precision": result["precision"],
+            "Loss Recall": result["recall"],
+            "Loss F1-Score": result["f1"],
+        }
+        for name, result in results.items()
+    ]).sort_values(
+        by=["Loss F1-Score", "Loss Recall", "Accuracy"],
+        ascending=False,
+    ).reset_index(drop=True)
 
     best_name = comparison.iloc[0]["Model"]
-    best_info = results[best_name]
-
-    final_model = clone(best_info["model"])
-    if best_info["uses_scaling"]:
-        final_scaler = StandardScaler()
-        X_full = final_scaler.fit_transform(X_encoded)
-    else:
-        final_scaler = None
-        X_full = X_encoded
-    final_model.fit(X_full, y)
+    final_model = clone(results[best_name]["model"])
+    final_model.fit(X, y)
 
     return {
         "comparison": comparison,
         "best_name": best_name,
         "final_model": final_model,
-        "final_scaler": final_scaler,
-        "encoded_columns": X_encoded.columns.tolist(),
     }
+
 
 model_bundle = train_models(df)
 
+
 def predict_profit_status(input_dict):
-    row = pd.DataFrame([input_dict])
-    row_encoded = pd.get_dummies(row, drop_first=True)
-    row_encoded = row_encoded.reindex(columns=model_bundle["encoded_columns"], fill_value=0)
-    if model_bundle["final_scaler"] is not None:
-        row_final = model_bundle["final_scaler"].transform(row_encoded)
-    else:
-        row_final = row_encoded
-    pred = model_bundle["final_model"].predict(row_final)[0]
+    # The fitted pipeline performs the same encoding and scaling used in training.
+    row = pd.DataFrame([input_dict], columns=FEATURES)
+    final_model = model_bundle["final_model"]
+    pred = final_model.predict(row)[0]
+
     proba = None
-    if hasattr(model_bundle["final_model"], "predict_proba"):
-        classes = list(model_bundle["final_model"].classes_)
-        probs = model_bundle["final_model"].predict_proba(row_final)[0]
+    if hasattr(final_model, "predict_proba"):
+        classes = list(final_model.named_steps["model"].classes_)
+        probs = final_model.predict_proba(row)[0]
         proba = dict(zip(classes, probs))
+
     return pred, proba
+
 
 # ---------------------------------------------------------------
 # SIDEBAR NAVIGATION
@@ -665,7 +688,6 @@ if page == "Profit/Loss Predictor":
             quantity = st.number_input("Quantity", min_value=1, max_value=20, value=2, step=1)
             discount = st.slider("Discount", min_value=0.0, max_value=0.8, value=0.0, step=0.05)
         with c2:
-            delivery_days = st.number_input("Delivery Days", min_value=0, max_value=14, value=4, step=1)
             month = st.selectbox("Order Month", list(range(1, 13)), index=10,
                                   format_func=lambda m: pd.Timestamp(2020, m, 1).strftime("%B"))
 
@@ -711,7 +733,7 @@ if page == "Profit/Loss Predictor":
         if predict_btn:
             input_dict = {
                 "Sales": sales, "Quantity": quantity, "Discount": discount,
-                "Delivery Days": delivery_days, "Order Month Number": month,
+                "Order Month Number": month,
                 "Ship Mode": ship_mode, "Segment": segment, "Region": region,
                 "Category": category, "Sub-Category": sub_category,
             }
@@ -729,7 +751,7 @@ if page == "Profit/Loss Predictor":
             <div class="{css_class}">
                 <h2>{icon} Predicted: {pred}</h2>
                 <p>{'This order is expected to be profitable.' if pred=='Profit' else 'This order is expected to result in a loss.'}</p>
-                {f'<p style="font-size:1.5rem;font-weight:700;margin-top:0.6rem;position:relative;">{confidence:.1f}% confidence</p>' if confidence else ''}
+                {f'<p style="font-size:1.5rem;font-weight:700;margin-top:0.6rem;position:relative;">{confidence:.1f}% estimated probability</p>' if confidence else ''}
                 {conf_bar_html}
             </div>
             """, unsafe_allow_html=True)
@@ -746,7 +768,9 @@ if page == "Profit/Loss Predictor":
                     hole=0.7,
                     marker=dict(colors=["#2F7D5B", "#B4443F"], line=dict(color="#FFFFFF", width=2)),
                     textinfo="label+percent",
-                    textfont=dict(size=13),
+                    textfont=dict(size=13, color="#0F1B2D"),
+                    insidetextfont=dict(color="#FFFFFF"),
+                    outsidetextfont=dict(color="#0F1B2D"),
                     hoverinfo="label+percent",
                 ))
                 fig_gauge.update_layout(
